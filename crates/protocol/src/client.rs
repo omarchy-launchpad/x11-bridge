@@ -1,7 +1,7 @@
 //! Blocking transport-independent consumer API. Run reads/writes off the UI thread.
 //! Pass owned pipes to `connect`; dropping Controls closes stdin and releases input.
 use crate::{
-    messages::{CAP_CAPTURE, CAP_INPUT, CAP_RESIZE, Input, MAX_TEXT, Message},
+    messages::{CAP_CAPTURE, CAP_CLIPBOARD, CAP_INPUT, CAP_RESIZE, Input, MAX_TEXT, Message},
     protocol::{Kind, Packet},
 };
 use std::{
@@ -33,6 +33,8 @@ pub enum Event {
     },
     Hidden,
     Destroyed,
+    /// Plain text another X11 client copied. Requires CAP_CLIPBOARD.
+    Clipboard(String),
 }
 #[derive(Default)]
 struct State {
@@ -108,7 +110,7 @@ pub fn connect_optional<R: Read, W: Write>(
     optional: u32,
 ) -> io::Result<(Events<R>, Controls<W>)> {
     if required & CAP_CAPTURE == 0
-        || (required | optional) & !(CAP_CAPTURE | CAP_INPUT | CAP_RESIZE) != 0
+        || (required | optional) & !(CAP_CAPTURE | CAP_INPUT | CAP_RESIZE | CAP_CLIPBOARD) != 0
     {
         return Err(invalid("invalid requested capabilities"));
     }
@@ -182,7 +184,8 @@ impl<R: Read> Events<R> {
             if !matches!(
                 packet.kind,
                 Kind::Window | Kind::Frame | Kind::Pause | Kind::Destroy | Kind::Error
-            ) {
+            ) && !(packet.kind == Kind::Clipboard && self.info.capabilities & CAP_CLIPBOARD != 0)
+            {
                 return Err(invalid("unexpected agent message direction"));
             }
             let message = Message::from_packet(packet)?;
@@ -234,6 +237,7 @@ impl<R: Read> Events<R> {
                 Message::Error(_) => {
                     return Err(io::Error::other("remote agent reported an error"));
                 }
+                Message::Clipboard(text) => Event::Clipboard(text),
                 _ => unreachable!(),
             }));
         }
@@ -295,6 +299,16 @@ impl<W: Write> Controls<W> {
             ));
         }
         self.send(Message::Resize { width, height })
+    }
+    /// Offer plain text for X11 clients to paste.
+    pub fn clipboard(&mut self, text: String) -> io::Result<()> {
+        if self.info.capabilities & CAP_CLIPBOARD == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "clipboard was not negotiated",
+            ));
+        }
+        self.send(Message::Clipboard(text))
     }
     pub fn pause(&mut self) -> io::Result<()> {
         self.set_paused(true)?;

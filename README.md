@@ -71,7 +71,13 @@ the subscription. EOF ends the transport. Applications survive disconnect.
 Consumer Pause stops capture and releases input. Resume requests a fresh frame.
 Malformed messages, stale identities, unsupported directions and rejected input
 terminate the transport and release held input. Text is limited to 4096 bytes;
-packets are limited to 32 MiB, consumer payloads to 64 bytes.
+packets are limited to 32 MiB, consumer payloads to 1 MiB.
+
+With `--allow-input` and XFIXES, the agent offers the clipboard capability.
+Either side may then send Clipboard, plain UTF-8 text of up to 1 MiB. Consumer
+text makes the agent own the X11 `CLIPBOARD` selection; text another X11 client
+copies is sent to the consumer. Images, rich text and INCR transfers are not
+supported.
 
 XTEST is global input. Keyboard input and raw `--window` streams require the
 selected window to hold keyboard focus. Desktop-entry viewers can click an
@@ -204,5 +210,5 @@ Test runner privacy checks independently:
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-Clipboard, audio, and codecs are outside the bridge protocol. The consumer
+Audio and codecs are outside the bridge protocol. The consumer
 handles native macOS rendering.

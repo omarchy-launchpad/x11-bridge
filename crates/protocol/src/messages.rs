@@ -5,7 +5,10 @@ use std::io;
 pub const CAP_CAPTURE: u32 = 1;
 pub const CAP_INPUT: u32 = 2;
 pub const CAP_RESIZE: u32 = 4;
+pub const CAP_CLIPBOARD: u32 = 8;
 pub const MAX_TEXT: usize = 4096;
+/// Plain-text clipboard limit, in UTF-8 bytes.
+pub const MAX_CLIPBOARD: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
@@ -39,6 +42,8 @@ pub enum Message {
     Pause,
     Resume,
     Error(String),
+    /// Plain UTF-8 text on the clipboard. Either side may send it.
+    Clipboard(String),
 }
 
 fn invalid() -> io::Error {
@@ -113,6 +118,9 @@ impl Message {
             Kind::Error if p.len() <= MAX_TEXT => {
                 Self::Error(String::from_utf8(p.clone()).map_err(|_| invalid())?)
             }
+            Kind::Clipboard if p.len() <= MAX_CLIPBOARD => {
+                Self::Clipboard(String::from_utf8(p.clone()).map_err(|_| invalid())?)
+            }
             Kind::Input => Self::Input(match p.as_slice() {
                 [0, rest @ ..] if rest.len() == 8 => Input::Motion {
                     x: integer(rest, 0)?,
@@ -172,6 +180,10 @@ impl Message {
             Self::Error(s) => {
                 payload.extend(s.as_bytes());
                 Kind::Error
+            }
+            Self::Clipboard(s) => {
+                payload.extend(s.as_bytes());
+                Kind::Clipboard
             }
             Self::Input(input) => {
                 match input {
@@ -256,6 +268,8 @@ mod tests {
             Message::Pause,
             Message::Resume,
             Message::Error("failure".into()),
+            Message::Clipboard(String::new()),
+            Message::Clipboard("copied 文字".into()),
             Message::Input(Input::Motion { x: 12, y: 34 }),
             Message::Input(Input::Key {
                 keysym: 0xff0d,
@@ -294,6 +308,25 @@ mod tests {
                 title: "x".repeat(MAX_TEXT + 1)
             }
             .packet(1, 1)
+            .is_err()
+        );
+        assert!(
+            Message::Clipboard("x".repeat(MAX_CLIPBOARD + 1))
+                .packet(1, 1)
+                .is_err()
+        );
+        assert!(
+            Message::Clipboard("x".repeat(MAX_CLIPBOARD))
+                .packet(1, 1)
+                .is_ok()
+        );
+        assert!(
+            Message::decode(&Packet {
+                kind: Kind::Clipboard,
+                generation: 1,
+                window: 1,
+                payload: vec![0xff]
+            })
             .is_err()
         );
         assert!(

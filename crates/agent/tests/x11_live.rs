@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 use x11_bridge_protocol::{
-    messages::{CAP_CAPTURE, CAP_INPUT, Input, Message},
+    messages::{CAP_CAPTURE, CAP_CLIPBOARD, CAP_INPUT, CAP_RESIZE, Input, Message},
     protocol::Packet,
 };
 use x11rb::{
@@ -15,6 +15,7 @@ use x11rb::{
     connection::Connection,
     protocol::{Event, xproto::*},
     rust_connection::RustConnection,
+    wrapper::ConnectionExt as _,
 };
 
 struct Fixture {
@@ -120,16 +121,11 @@ impl Agent {
         let hello = agent.next();
         agent.generation = hello.generation;
         assert_eq!(hello.window, 0);
-        let caps = CAP_CAPTURE | if input { CAP_INPUT } else { 0 };
+        let caps = CAP_CAPTURE | if input { CAP_INPUT | CAP_CLIPBOARD } else { 0 };
         assert_eq!(
             Message::decode(&hello).unwrap(),
             Message::Hello {
-                capabilities: caps
-                    | if input {
-                        x11_bridge_protocol::messages::CAP_RESIZE
-                    } else {
-                        0
-                    }
+                capabilities: caps | if input { CAP_RESIZE } else { 0 }
             }
         );
         agent.send_at(Message::Hello { capabilities: caps }, 0, agent.generation);
@@ -441,4 +437,100 @@ fn destruction_with_pending_damage() {
         }
     }
     assert!(agent.wait());
+}
+
+fn atom(c: &RustConnection, name: &[u8]) -> Atom {
+    c.intern_atom(false, name).unwrap().reply().unwrap().atom
+}
+
+#[test]
+#[ignore = "requires an authenticated X11 display in X11_BRIDGE_DISPLAY"]
+fn clipboard_text_flows_both_ways() {
+    let f = Fixture::new();
+    let mut agent = Agent::new(&f, true);
+    let (clipboard, utf8, property) = (
+        atom(&f.c, b"CLIPBOARD"),
+        atom(&f.c, b"UTF8_STRING"),
+        atom(&f.c, b"FIXTURE_PASTE"),
+    );
+
+    // Consumer copy: an X11 client pastes it.
+    agent.send(Message::Clipboard("from consumer ✓".into()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while f
+        .c
+        .get_selection_owner(clipboard)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .owner
+        == x11rb::NONE
+    {
+        assert!(Instant::now() < deadline, "agent never took the clipboard");
+        thread::sleep(Duration::from_millis(10));
+    }
+    f.c.convert_selection(f.window, clipboard, utf8, property, CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+    loop {
+        assert!(Instant::now() < deadline, "paste never arrived");
+        if let Some(Event::SelectionNotify(e)) = f.c.poll_for_event().unwrap() {
+            assert_eq!(e.property, property);
+            let reply =
+                f.c.get_property(true, f.window, property, utf8, 0, 1024)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+            assert_eq!(reply.value, "from consumer ✓".as_bytes());
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // X11 copy: the consumer receives it.
+    f.c.set_selection_owner(f.window, clipboard, CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline, "copy never reached the consumer");
+        while let Some(event) = f.c.poll_for_event().unwrap() {
+            if let Event::SelectionRequest(e) = event {
+                let stored = e.target == utf8;
+                if stored {
+                    f.c.change_property8(
+                        PropMode::REPLACE,
+                        e.requestor,
+                        e.property,
+                        utf8,
+                        b"from x11",
+                    )
+                    .unwrap();
+                }
+                f.c.send_event(
+                    false,
+                    e.requestor,
+                    EventMask::NO_EVENT,
+                    SelectionNotifyEvent {
+                        response_type: SELECTION_NOTIFY_EVENT,
+                        sequence: 0,
+                        time: e.time,
+                        requestor: e.requestor,
+                        selection: e.selection,
+                        target: e.target,
+                        property: if stored { e.property } else { x11rb::NONE },
+                    },
+                )
+                .unwrap();
+                f.c.flush().unwrap();
+            }
+        }
+        if let Ok(p) = agent.packets.recv_timeout(Duration::from_millis(10))
+            && Message::decode(&p).unwrap() == Message::Clipboard("from x11".into())
+        {
+            break;
+        }
+    }
 }

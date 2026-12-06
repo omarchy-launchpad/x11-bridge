@@ -1,5 +1,6 @@
 use crate::{
     Result,
+    clipboard::Clipboard,
     input::{InputMode, InputState},
     pixels::Layout,
 };
@@ -14,8 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 use x11_bridge_protocol::{
-    messages::{CAP_CAPTURE, CAP_INPUT, CAP_RESIZE, Message},
-    protocol::{MAX_PAYLOAD, Packet},
+    messages::{CAP_CAPTURE, CAP_CLIPBOARD, CAP_INPUT, CAP_RESIZE, MAX_CLIPBOARD, Message},
+    protocol::{Kind, MAX_PAYLOAD, Packet},
 };
 use x11rb::{
     connection::Connection,
@@ -32,8 +33,19 @@ use x11rb::{
 // At most one queued full frame; replacing it coalesces stale updates.
 type Mailbox = Arc<(Mutex<Option<Vec<Packet>>>, Condvar)>;
 fn publish(mailbox: &Mailbox, messages: Vec<Packet>) {
-    *mailbox.0.lock().unwrap() = Some(messages);
+    let mut queued = mailbox.0.lock().unwrap();
+    *queued = Some(coalesce(queued.take(), messages));
     mailbox.1.notify_one();
+}
+// Frames replace each other, but an unwritten clipboard update survives
+// until a newer clipboard update replaces it.
+fn coalesce(queued: Option<Vec<Packet>>, messages: Vec<Packet>) -> Vec<Packet> {
+    let clipboard = queued
+        .into_iter()
+        .flatten()
+        .rfind(|p| p.kind == Kind::Clipboard)
+        .filter(|_| !messages.iter().any(|p| p.kind == Kind::Clipboard));
+    clipboard.into_iter().chain(messages).collect()
 }
 // Deliver terminal state when possible, but never hang on a stalled consumer.
 fn finish(writer: thread::JoinHandle<()>, failed: &AtomicBool) -> Result<()> {
@@ -183,9 +195,19 @@ pub fn run(
     .check()?;
     let capture = Capture::new(c, window)?;
     let mut input = InputState::new(c, window, root, input_mode);
+    let mut clipboard = if allow_input {
+        Clipboard::new(c, root)?
+    } else {
+        None
+    };
     let capabilities = CAP_CAPTURE
         | if allow_input {
             CAP_INPUT | CAP_RESIZE
+        } else {
+            0
+        }
+        | if clipboard.is_some() {
+            CAP_CLIPBOARD
         } else {
             0
         };
@@ -228,7 +250,7 @@ pub fn run(
     thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         loop {
-            let packet = Packet::read_limited(&mut stdin, 64);
+            let packet = Packet::read_limited(&mut stdin, MAX_CLIPBOARD);
             let done = !matches!(packet, Ok(Some(_)));
             if tx.send(packet).is_err() || done {
                 break;
@@ -238,6 +260,7 @@ pub fn run(
     let mut negotiated = false;
     let mut negotiated_resize = false;
     let mut negotiated_input = false;
+    let mut negotiated_clipboard = false;
     let mut capture_failures = 0;
     let mut paused = false;
     let mut dirty = true;
@@ -261,6 +284,11 @@ pub fn run(
                         }
                         negotiated_resize = matches!(message, Message::Hello {capabilities: flags} if flags & CAP_RESIZE != 0);
                         negotiated_input = matches!(message, Message::Hello {capabilities: flags} if flags & CAP_INPUT != 0);
+                        negotiated_clipboard = matches!(message, Message::Hello {capabilities: flags} if flags & CAP_CLIPBOARD != 0);
+                        if negotiated_clipboard && let Some(clipboard) = &clipboard {
+                            // Start the consumer with whatever X11 clients already copied.
+                            clipboard.request(x11rb::CURRENT_TIME)?;
+                        }
                         negotiated = true;
                         continue;
                     }
@@ -277,6 +305,11 @@ pub fn run(
                                 &ConfigureWindowAux::new().width(width).height(height),
                             )?
                             .check()?;
+                        }
+                        Message::Clipboard(text) if negotiated_clipboard => {
+                            if let Some(clipboard) = &mut clipboard {
+                                clipboard.set(text)?;
+                            }
                         }
                         Message::Pause => {
                             paused = true;
@@ -311,6 +344,15 @@ pub fn run(
             let Some(event) = c.poll_for_event()? else {
                 break;
             };
+            if let Some(clipboard) = &mut clipboard
+                && let Some(text) = clipboard.handle(&event)?
+                && negotiated_clipboard
+            {
+                publish(
+                    &mailbox,
+                    vec![Message::Clipboard(text).packet(generation, 1)?],
+                );
+            }
             match event {
                 Event::DestroyNotify(event) if event.window == window => {
                     input.release()?;
@@ -404,5 +446,33 @@ pub fn run(
         }
         c.flush()?;
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(message: Message) -> Packet {
+        message.packet(1, 1).unwrap()
+    }
+
+    #[test]
+    fn frames_coalesce_but_clipboard_survives_until_replaced() {
+        let frame = || {
+            packet(Message::Frame {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+            })
+        };
+        let copied = |text: &str| packet(Message::Clipboard(text.into()));
+        let queued = coalesce(None, vec![copied("a")]);
+        let queued = coalesce(Some(queued), vec![frame()]);
+        assert_eq!(queued, vec![copied("a"), frame()]);
+        let queued = coalesce(Some(queued), vec![frame()]);
+        assert_eq!(queued, vec![copied("a"), frame()]);
+        let queued = coalesce(Some(queued), vec![copied("b")]);
+        assert_eq!(queued, vec![copied("b")]);
     }
 }

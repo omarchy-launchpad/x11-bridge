@@ -24,6 +24,7 @@ pub enum Kind {
     Resume = 7,
     Error = 8,
     Resize = 9,
+    Clipboard = 10,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -92,6 +93,7 @@ impl Packet {
             7 => Kind::Resume,
             8 => Kind::Error,
             9 => Kind::Resize,
+            10 => Kind::Clipboard,
             _ => return Err(invalid("unknown message kind")),
         };
         let size = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
