@@ -1,5 +1,6 @@
 //! Authenticated X11 catalogue and selected-window stdio streaming agent.
 mod appimage;
+mod clipboard;
 mod desktop;
 mod input;
 mod pixels;

@@ -1,7 +1,7 @@
 use std::io::{self, Cursor, Write};
 use x11_bridge_protocol::{
     client::{self, Event},
-    messages::{CAP_CAPTURE, CAP_INPUT, Input, Message},
+    messages::{CAP_CAPTURE, CAP_CLIPBOARD, CAP_INPUT, Input, Message},
     protocol::Packet,
 };
 fn bytes(messages: impl IntoIterator<Item = (u64, u64, Message)>) -> Vec<u8> {
@@ -109,6 +109,50 @@ fn hide_remap_destroy_and_paused_frames() {
     assert_eq!(events.next_event().unwrap(), Some(Event::Destroyed)); // paused frame discarded
     assert_eq!(events.next_event().unwrap(), None);
     assert!(controls.resume().is_err());
+}
+#[test]
+fn clipboard_flows_both_ways_only_when_negotiated() {
+    let copied = (7, 1, Message::Clipboard("from linux".into()));
+    let mut output = Vec::new();
+    let (mut events, mut controls) = client::connect_optional(
+        Cursor::new(bytes([hello(CAP_CAPTURE | CAP_CLIPBOARD), copied.clone()])),
+        &mut output,
+        CAP_CAPTURE,
+        CAP_CLIPBOARD,
+    )
+    .unwrap();
+    assert_eq!(
+        events.next_event().unwrap(),
+        Some(Event::Clipboard("from linux".into()))
+    );
+    controls.clipboard("from mac".into()).unwrap();
+    drop(controls);
+    let mut output = Cursor::new(output);
+    for expected in [
+        Message::Hello {
+            capabilities: CAP_CAPTURE | CAP_CLIPBOARD,
+        },
+        Message::Clipboard("from mac".into()),
+    ] {
+        assert_eq!(
+            Message::decode(&Packet::read(&mut output).unwrap().unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    // An older agent does not offer the capability.
+    let (mut events, mut controls) = client::connect_optional(
+        Cursor::new(bytes([hello(CAP_CAPTURE), copied])),
+        Vec::new(),
+        CAP_CAPTURE,
+        CAP_CLIPBOARD,
+    )
+    .unwrap();
+    assert_eq!(
+        controls.clipboard("x".into()).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert!(events.next_event().is_err());
 }
 #[test]
 fn rejects_capabilities_and_bad_handshakes() {

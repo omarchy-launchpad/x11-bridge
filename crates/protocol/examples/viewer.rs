@@ -178,6 +178,7 @@ mod mac {
                             state.ended = true;
                             break;
                         }
+                        Event::Clipboard(_) => {}
                     }
                 }
                 Ok(())
